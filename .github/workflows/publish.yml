@@ -1,0 +1,52 @@
+name: Publish verified REFES installer
+on:
+  push:
+    branches: ['incoming/**']
+permissions:
+  contents: write
+concurrency:
+  group: stable-windows
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify signature, version and installer
+        run: |
+          cat package.part-* > "$RUNNER_TEMP/setup.exe"
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import {verify,createHash} from 'node:crypto';
+          const {payload,signature}=JSON.parse(fs.readFileSync('refes-update.json'));
+          if(!verify(null,Buffer.from(payload),fs.readFileSync('update-public.pem'),Buffer.from(signature,'base64')))throw Error('Invalid signature');
+          const {version,size,sha256,notes}=JSON.parse(payload);
+          if(!/^\d+\.\d+\.\d+$/.test(version)||!process.env.GITHUB_REF_NAME.startsWith('incoming/'+version+'/'))throw Error('Version mismatch');
+          const bytes=fs.readFileSync(process.env.RUNNER_TEMP+'/setup.exe');
+          if(size!==bytes.length||sha256!==createHash('sha256').update(bytes).digest('hex'))throw Error('Invalid package');
+          fs.writeFileSync('notes.txt',notes);
+          fs.appendFileSync(process.env.GITHUB_ENV,'VERSION='+version+'\n');
+          NODE
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          asset="REFES-Setup-$VERSION.exe"
+          tag="refes-v$VERSION"
+          mv "$RUNNER_TEMP/setup.exe" "$asset"
+          current=$(gh release list --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
+          if [ "$current" != "$tag" ]; then
+            test -z "$current" || test "$(printf '%s\n' "$current" "$tag" | sort -V | tail -1)" = "$tag"
+            gh release create "$tag" "$asset" refes-update.json --target main --latest --title "REFES Desktop $VERSION · Windows" --notes-file notes.txt
+          else
+            gh release download "$tag" -p refes-update.json -D "$RUNNER_TEMP"
+            cmp refes-update.json "$RUNNER_TEMP/refes-update.json"
+          fi
+      - name: Remove temporary distribution branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
